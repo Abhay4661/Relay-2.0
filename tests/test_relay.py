@@ -58,9 +58,10 @@ class RelayToolsTest(unittest.TestCase):
 
     def test_live_command_streaming(self) -> None:
         chunks = []
+        cmd = "Write-Output STREAM_A; Write-Output STREAM_B" if sys.platform == "win32" else "echo STREAM_A; echo STREAM_B"
         res = app._execute_tool_live(
             "run_command",
-            {"command": "Write-Output STREAM_A; Write-Output STREAM_B"},
+            {"command": cmd},
             self.tmp,
             True,
             None,
