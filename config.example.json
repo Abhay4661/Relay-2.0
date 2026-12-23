@@ -1,0 +1,16 @@
+{
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "base_url": "https://api.openai.com/v1",
+  "api_key": "",
+  "nvidia_api_key": "",
+  "search_provider": "auto",
+  "search_api_key": "",
+  "workspace": "./workspace",
+  "confirm_commands": true,
+  "lock_to_workspace": true,
+  "max_steps": 15,
+  "system_prompt": "You are Relay 2.0, a direct execution AI agent. Follow the user's instructions strictly and literally as given.",
+  "lan_mode": true,
+  "access_pin": ""
+}

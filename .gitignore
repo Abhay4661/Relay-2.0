@@ -1,0 +1,18 @@
+# Secrets & local state (NEVER commit!)
+config.json
+.env
+*.pem
+*.key
+
+# Private runtime data & logs
+sessions/
+usage.json
+schedules.json
+workspace/
+*.log
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+venv/
