@@ -196,6 +196,7 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("EXECUTOR_PORT", "8765"))
 
 _LOCK = threading.RLock()
+_CHAT_LOCK = threading.Lock()
 _CANCEL_EVENT = threading.Event()
 _STEER_QUEUE: list[str] = []
 _STEER_LOCK = threading.Lock()
@@ -1882,7 +1883,7 @@ class ExecutorHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         msg = f"{self.address_string()} - {format % args}"
         print(f"[relay] {msg}")
-        if "/api/logs" not in msg:
+        if "/api/logs" not in msg and "/api/files/version" not in msg:
             backend_log("HTTP", msg)
 
     def _is_loopback_client(self) -> bool:
@@ -2374,7 +2375,7 @@ class ExecutorHandler(BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             try:
-                with _LOCK:
+                with _CHAT_LOCK:
                     res = STATE.handle_chat(
                         message or "Inspect the attached files.",
                         attachments=attachments,
