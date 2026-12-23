@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import app  # noqa: E402
+import orchestration  # noqa: E402
 import scheduler  # noqa: E402
 import tools  # noqa: E402
 import vv_tools  # noqa: E402
@@ -154,6 +155,69 @@ class RelayAppTest(unittest.TestCase):
             self.assertIn("binary", r["error"].lower())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_orchestration_hierarchy_permissions_hooks_compact(self) -> None:
+        base = Path(tempfile.mkdtemp(prefix="relay_orch_base_"))
+        ws = Path(tempfile.mkdtemp(prefix="relay_orch_ws_"))
+        try:
+            # 1. Instruction hierarchy: global -> workspace -> subfolder
+            (base / "RELAY.md").write_text("GLOBAL_RULE", encoding="utf-8")
+            (ws / "RELAY.md").write_text("WS_RULE", encoding="utf-8")
+            sub = ws / "ecu" / "bcm"
+            sub.mkdir(parents=True)
+            (sub / "RELAY.md").write_text("SUB_RULE", encoding="utf-8")
+            merged = orchestration.load_instruction_hierarchy(base, ws, ["ecu/bcm/sim.py"])
+            self.assertIn("GLOBAL_RULE", merged)
+            self.assertIn("WS_RULE", merged)
+            self.assertIn("SUB_RULE", merged)
+
+            # 2. Layered permissions: deny > ask > allow
+            perms = orchestration.DEFAULT_PERMISSIONS
+            self.assertEqual(orchestration.evaluate_permission("run_command", {"command": "shutdown /r"}, perms, False), "deny")
+            self.assertEqual(orchestration.evaluate_permission("delete_file", {"path": "a.txt"}, perms, False), "ask")
+            self.assertEqual(orchestration.evaluate_permission("run_command", {"command": "pytest -v"}, perms, True), "allow")
+
+            # 3. Lifecycle hooks (post_write python syntax check)
+            py_ok = sub / "ok.py"
+            py_ok.write_text("x = 1 + 2\n", encoding="utf-8")
+            hooks = orchestration.DEFAULT_HOOKS
+            res_ok = orchestration.run_hooks("post_write", hooks, ws, {"path": "ecu/bcm/ok.py", "tool": "write_file"})
+            self.assertTrue(res_ok and res_ok[0]["ok"])
+
+            # 4. Context compaction
+            gh = [{"role": "user", "parts": [{"text": f"msg {i}" * 20}]} for i in range(10)]
+            oh = [{"role": "user", "content": f"msg {i}" * 20} for i in range(10)]
+            ui = [{"type": "user", "text": f"Turn {i}"} for i in range(10)]
+            comp = orchestration.compact_histories(gh, oh, ui, keep_last=2)
+            self.assertTrue(comp["ok"])
+            self.assertLess(comp["after_chars"], comp["before_chars"])
+
+            # 5. Task memory normalization
+            tasks = orchestration.normalize_tasks(["Write CAPL", {"title": "Run HIL", "status": "done"}])
+            self.assertEqual(len(tasks), 2)
+            self.assertIn("[done] Run HIL", orchestration.format_tasks_prompt(tasks))
+
+            # 6. Custom plugin SSRF guard
+            plugs = {"tools": [{"name": "local", "type": "http", "url": "http://127.0.0.1:9999/secret", "enabled": True}]}
+            pr = orchestration.execute_custom_tool("plugin_local", {}, plugs, ws)
+            self.assertIsNotNone(pr)
+            self.assertFalse(pr["ok"])
+            self.assertIn("blocked", pr["error"].lower())
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+            shutil.rmtree(ws, ignore_errors=True)
+
+    def test_steering_and_retryable_detection(self) -> None:
+        st = app.AgentState()
+        self.assertTrue(st._is_retryable_err(RuntimeError("HTTP 429 Too Many Requests")))
+        self.assertTrue(st._is_retryable_err(RuntimeError("HTTP 503 Service Unavailable")))
+        self.assertFalse(st._is_retryable_err(RuntimeError("HTTP 401 Unauthorized")))
+        with app._STEER_LOCK:
+            app._STEER_QUEUE.clear()
+            app._STEER_QUEUE.append("switch to unittest")
+        notes = st._drain_steering(True, None)
+        self.assertEqual(notes, ["switch to unittest"])
+        self.assertEqual(len(app._STEER_QUEUE), 0)
 
 
 if __name__ == "__main__":

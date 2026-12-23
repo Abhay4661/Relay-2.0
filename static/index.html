@@ -368,6 +368,7 @@
           <button class="tab" data-tab="sessions">Chats</button>
           <button class="tab" data-tab="skills">Skills</button>
           <button class="tab" data-tab="schedules">Auto</button>
+          <button class="tab" data-tab="orch">Orch</button>
           <button class="tab" data-tab="log">Log</button>
         </div>
         <button id="refreshFilesBtn" class="mini-btn">↻</button>
@@ -494,6 +495,41 @@
         <pre id="termOutput" class="term-out" style="flex:1;max-height:none;min-height:240px;">$ Ready</pre>
       </div>
 
+      <div id="orchPanel" class="mirror-body" style="display:none;">
+        <div class="card-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="color:var(--accent);font-size:11.5px;">Task Memory</strong>
+            <button id="compactNowBtn" class="mini-btn" title="Summarize older history turns">/compact</button>
+          </div>
+          <div style="display:flex;gap:4px;">
+            <input id="newTaskInput" type="text" placeholder="Add persistent session task..." style="flex:1;padding:5px 8px;border-radius:7px;background:rgba(3,6,12,0.8);border:1px solid rgba(196,214,255,0.16);color:var(--text);font-size:11.5px;outline:none;" />
+            <button id="addTaskBtn" class="mini-btn primary">Add</button>
+          </div>
+          <div id="tasksList" style="display:flex;flex-direction:column;gap:4px;"></div>
+        </div>
+        <div class="card-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="color:var(--accent);font-size:11.5px;">Permissions (permissions.json)</strong>
+            <button id="savePermsBtn" class="mini-btn primary">Save</button>
+          </div>
+          <textarea id="permsEditor" style="width:100%;min-height:95px;padding:6px 8px;border-radius:7px;background:#04070d;color:var(--text);font-family:var(--mono);font-size:10.5px;border:1px solid rgba(196,214,255,0.14);outline:none;"></textarea>
+        </div>
+        <div class="card-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="color:var(--accent);font-size:11.5px;">Lifecycle Hooks (hooks.json)</strong>
+            <button id="saveHooksBtn" class="mini-btn primary">Save</button>
+          </div>
+          <textarea id="hooksEditor" style="width:100%;min-height:95px;padding:6px 8px;border-radius:7px;background:#04070d;color:var(--text);font-family:var(--mono);font-size:10.5px;border:1px solid rgba(196,214,255,0.14);outline:none;"></textarea>
+        </div>
+        <div class="card-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="color:var(--accent);font-size:11.5px;">Custom Tool Plugins (plugins.json)</strong>
+            <button id="savePluginsBtn" class="mini-btn primary">Save</button>
+          </div>
+          <textarea id="pluginsEditor" style="width:100%;min-height:76px;padding:6px 8px;border-radius:7px;background:#04070d;color:var(--text);font-family:var(--mono);font-size:10.5px;border:1px solid rgba(196,214,255,0.14);outline:none;"></textarea>
+        </div>
+      </div>
+
       <div id="logPanel" class="mirror-body" style="display:none;"></div>
     </section>
 
@@ -520,7 +556,8 @@
           <button id="micBtn" class="icon-btn" type="button" title="Voice input">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
           </button>
-          <label class="pill-toggle team-toggle" title="Role-based sub-agents: Planner -> Builder -> Verifier"><input id="teamToggle" type="checkbox" /><span class="switch"></span><span>Team</span></label>
+          <label class="pill-toggle team-toggle" title="Sequential sub-agents: Planner -> Builder -> Verifier"><input id="teamToggle" type="checkbox" /><span class="switch"></span><span>Team</span></label>
+          <label class="pill-toggle team-toggle" title="Parallel sub-agents: Security · Tester · Docs · Optimizer"><input id="parallelToggle" type="checkbox" /><span class="switch"></span><span>Parallel</span></label>
           <textarea id="promptInput" rows="1" placeholder="Command, /skill, attach file, or speak..."></textarea>
           <button id="stopBtn" class="danger" type="button" style="display:none;">Stop</button>
           <button id="sendBtn" class="primary" type="button">Run</button>
@@ -1132,6 +1169,10 @@
       const desc = document.createElement("div"); desc.className = "hint"; desc.textContent = sk.description;
       box.appendChild(top); box.appendChild(desc); list.appendChild(box);
     }
+    const compChip = document.createElement("button"); compChip.type = "button"; compChip.className = "skill-chip";
+    compChip.textContent = "/compact"; compChip.title = "Compact session history to save tokens";
+    compChip.onclick = async () => { promptInput.value = "/compact"; await sendMessage(); };
+    bar.appendChild(compChip);
   }
 
   function renderSchedules(schedules) {
@@ -1245,16 +1286,25 @@
 
   async function sendMessage() {
     const text = promptInput.value.trim();
-    if ((!text && !pendingAttachments.length) || busy) return;
+    if (busy) {
+      if (!text) return;
+      promptInput.value = ""; promptInput.style.height = "auto";
+      await api("/api/steer", "POST", { message: text }).catch(() => {});
+      addMessage("user", `[Steer queued] ${text}`);
+      return;
+    }
+    if (!text && !pendingAttachments.length) return;
     stopSpeaking();
     const sentAtt = [...pendingAttachments];
     const displayText = text || `Inspect ${sentAtt.join(", ")}`;
-    const mode = teamToggle.checked ? "team" : "direct";
+    const parEl = $("parallelToggle");
+    const mode = parEl && parEl.checked ? "parallel" : (teamToggle.checked ? "team" : "direct");
     lastUserPrompt = displayText;
     promptInput.value = ""; promptInput.style.height = "auto";
     pendingAttachments = []; renderAttachments();
-    addMessage("user", (mode === "team" ? "[Team] " : "") + displayText + (sentAtt.length ? `\n[Attached: ${sentAtt.join(", ")}]` : ""));
-    setBusy(true); setStatus("busy", mode === "team" ? "Team..." : "Running..."); startFocusBar("Connecting to model...");
+    const modeTag = mode === "parallel" ? "[Parallel] " : (mode === "team" ? "[Team] " : "");
+    addMessage("user", modeTag + displayText + (sentAtt.length ? `\n[Attached: ${sentAtt.join(", ")}]` : ""));
+    setBusy(true); setStatus("busy", mode === "parallel" ? "Parallel..." : (mode === "team" ? "Team..." : "Running...")); startFocusBar("Connecting to model...");
 
     let liveBubble = null;
     let liveText = "";
@@ -1299,6 +1349,7 @@
           const evt = JSON.parse(line.slice(5).trim());
           if (evt.type === "usage" && evt.usage) { updateUsageUI(evt.usage); }
           else if (evt.type === "focus") { startFocusBar(evt.text); }
+          else if (evt.type === "steer") { startFocusBar(`Steering: ${String(evt.text || "").slice(0, 48)}`); }
           else if (evt.type === "tool_start") { showRunningTool(evt.tool, evt.args, evt.step, evt.max_steps); }
           else if (evt.type === "tool_output" && activeTermEl) { activeTermEl.textContent += evt.chunk; activeTermEl.scrollTop = activeTermEl.scrollHeight; }
           else if (evt.type === "stage") { activeStageBody = addStageCard(evt.role, ""); activeStageText = ""; liveBubble = null; liveText = ""; startFocusBar(`Team · ${evt.role}...`); setStatus("busy", `${evt.role}...`); }
@@ -1372,11 +1423,12 @@
 
   function switchTab(tab) {
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tab));
-    ["files", "vv", "tests", "term", "sessions", "skills", "schedules", "log"].forEach((k) => { const el = $(`${k}Panel`); if (el) el.style.display = tab === k ? "flex" : "none"; });
+    ["files", "vv", "tests", "term", "sessions", "skills", "schedules", "orch", "log"].forEach((k) => { const el = $(`${k}Panel`); if (el) el.style.display = tab === k ? "flex" : "none"; });
     ["Files", "Sessions", "Skills", "Schedules", "Log"].forEach((cap) => { const el = $(`rail${cap}`); if (el) el.classList.toggle("active", tab === cap.toLowerCase()); });
     if (logPollTimer) { clearInterval(logPollTimer); logPollTimer = null; }
     if (tab === "log") { loadBackendLogs(); logPollTimer = setInterval(loadBackendLogs, 1500); }
     if (tab === "tests") discoverTests();
+    if (tab === "orch") loadOrch();
   }
   const appRoot = document.querySelector(".app");
   function setMobileView(view) {
@@ -1741,6 +1793,8 @@
       { label: "Open Saved Chats", tag: "tab", run: () => { switchTab("sessions"); loadSessions(); } },
       { label: "Open Skills", tag: "tab", run: () => { switchTab("skills"); loadSkills(); } },
       { label: "Open Schedules (Auto)", tag: "tab", run: () => { switchTab("schedules"); loadSchedules(); } },
+      { label: "Open Orchestration (Orch)", tag: "tab", run: () => switchTab("orch") },
+      { label: "Compact Context (/compact)", tag: "action", run: async () => { promptInput.value = "/compact"; await sendMessage(); } },
       { label: "Open Backend Console (Log)", tag: "tab", run: () => switchTab("log") },
       { label: "Edit Memory (RELAY.md)", tag: "action", run: () => openMemory() },
       { label: "Open Settings", tag: "action", run: () => openSettings() },
@@ -1763,6 +1817,51 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
     if (e.key === "Escape") document.querySelectorAll(".modal-backdrop.open").forEach((m) => { if (m.id !== "pinModal") m.classList.remove("open"); });
   });
+
+  let sessionTasks = [];
+  function renderTasks(tasks) {
+    sessionTasks = Array.isArray(tasks) ? tasks : [];
+    const box = $("tasksList"); if (!box) return; box.innerHTML = "";
+    if (!sessionTasks.length) { const h = document.createElement("div"); h.className = "hint"; h.textContent = "No tasks pinned to this session."; box.appendChild(h); return; }
+    sessionTasks.forEach((t, idx) => {
+      const row = document.createElement("div"); row.style.cssText = "display:flex;align-items:center;gap:6px;font-size:11.5px;";
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = t.status === "done";
+      cb.onchange = async () => { sessionTasks[idx].status = cb.checked ? "done" : "pending"; await api("/api/tasks", "POST", { tasks: sessionTasks }); renderTasks(sessionTasks); };
+      const sp = document.createElement("span"); sp.style.cssText = "flex:1;" + (t.status === "done" ? "text-decoration:line-through;color:var(--dim);" : ""); sp.textContent = t.title;
+      const dl = document.createElement("button"); dl.className = "mini-btn danger"; dl.textContent = "×";
+      dl.onclick = async () => { sessionTasks.splice(idx, 1); await api("/api/tasks", "POST", { tasks: sessionTasks }); renderTasks(sessionTasks); };
+      row.appendChild(cb); row.appendChild(sp); row.appendChild(dl); box.appendChild(row);
+    });
+  }
+  async function loadOrch() {
+    try {
+      const [tk, pm, hk, pl] = await Promise.all([api("/api/tasks"), api("/api/permissions"), api("/api/hooks"), api("/api/plugins")]);
+      renderTasks(tk.tasks || []);
+      $("permsEditor").value = JSON.stringify(pm, null, 2);
+      $("hooksEditor").value = JSON.stringify(hk, null, 2);
+      $("pluginsEditor").value = JSON.stringify(pl, null, 2);
+    } catch (_) {}
+  }
+  if ($("addTaskBtn")) $("addTaskBtn").onclick = async () => {
+    const title = $("newTaskInput").value.trim(); if (!title) return;
+    $("newTaskInput").value = "";
+    sessionTasks.push({ id: `t-${Date.now()}`, title, status: "pending" });
+    const d = await api("/api/tasks", "POST", { tasks: sessionTasks });
+    renderTasks(d.tasks || []);
+  };
+  if ($("compactNowBtn")) $("compactNowBtn").onclick = async () => {
+    const d = await api("/api/compact", "POST", {});
+    addMessage("agent", `Compacted context: **${(d.before_chars || 0).toLocaleString()} → ${(d.after_chars || 0).toLocaleString()} chars** (saved ${(d.saved_chars || 0).toLocaleString()}).`);
+  };
+  if ($("savePermsBtn")) $("savePermsBtn").onclick = async () => {
+    try { await api("/api/permissions", "POST", JSON.parse($("permsEditor").value)); setStatus("ok", "Permissions saved"); } catch (e) { alert("Invalid JSON: " + e.message); }
+  };
+  if ($("saveHooksBtn")) $("saveHooksBtn").onclick = async () => {
+    try { await api("/api/hooks", "POST", JSON.parse($("hooksEditor").value)); setStatus("ok", "Hooks saved"); } catch (e) { alert("Invalid JSON: " + e.message); }
+  };
+  if ($("savePluginsBtn")) $("savePluginsBtn").onclick = async () => {
+    try { await api("/api/plugins", "POST", JSON.parse($("pluginsEditor").value)); setStatus("ok", "Plugins saved"); } catch (e) { alert("Invalid JSON: " + e.message); }
+  };
 
   loadConfig();
 </script>

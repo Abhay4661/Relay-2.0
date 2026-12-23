@@ -18,6 +18,7 @@ Features:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ipaddress
 import json
 import mimetypes
@@ -41,6 +42,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 from scheduler import TaskScheduler
+from orchestration import (
+    compact_histories,
+    custom_tool_specs,
+    estimate_history_chars,
+    evaluate_permission,
+    execute_custom_tool,
+    format_tasks_prompt,
+    load_hooks,
+    load_instruction_hierarchy,
+    load_permissions,
+    load_plugins,
+    normalize_tasks,
+    run_hooks,
+    save_json as save_orch_json,
+)
 from vv_tools import analyze_log_file, decode_can_signal, decode_uds
 from tools import (
     apply_undo,
@@ -60,6 +76,9 @@ STATIC_DIR = BASE_DIR / "static"
 CONFIG_PATH = BASE_DIR / "config.json"
 USAGE_PATH = BASE_DIR / "usage.json"
 SCHEDULES_PATH = BASE_DIR / "schedules.json"
+PERMISSIONS_PATH = BASE_DIR / "permissions.json"
+HOOKS_PATH = BASE_DIR / "hooks.json"
+PLUGINS_PATH = BASE_DIR / "plugins.json"
 SESSIONS_DIR = BASE_DIR / "sessions"
 ACTIVE_SESSION_FILE = SESSIONS_DIR / "_active.txt"
 DEFAULT_WORKSPACE = BASE_DIR / "workspace"
@@ -166,6 +185,8 @@ PORT = int(os.environ.get("EXECUTOR_PORT", "8765"))
 
 _LOCK = threading.RLock()
 _CANCEL_EVENT = threading.Event()
+_STEER_QUEUE: list[str] = []
+_STEER_LOCK = threading.Lock()
 _BACKEND_LOGS: list[dict[str, str]] = []
 _LOG_LOCK = threading.Lock()
 
@@ -307,12 +328,50 @@ def expand_slash_skill(cfg: dict[str, Any], message: str) -> str:
     return message
 
 
-def effective_system_prompt(cfg: dict[str, Any], extra_role: str = "") -> str:
+def _all_gemini_tools() -> list[dict[str, Any]]:
+    base = gemini_tool_declarations()
+    extras = custom_tool_specs(load_plugins(PLUGINS_PATH))
+    if not extras:
+        return base
+    decls = list(base[0]["function_declarations"])
+    for sp in extras:
+        decls.append({
+            "name": sp["name"],
+            "description": sp["description"],
+            "parameters": sp["parameters"],
+        })
+    return [{"function_declarations": decls}]
+
+
+def _all_openai_tools() -> list[dict[str, Any]]:
+    base = list(openai_tool_declarations())
+    for sp in custom_tool_specs(load_plugins(PLUGINS_PATH)):
+        base.append({
+            "type": "function",
+            "function": {
+                "name": sp["name"],
+                "description": sp["description"],
+                "parameters": sp["parameters"],
+            },
+        })
+    return base
+
+
+def effective_system_prompt(
+    cfg: dict[str, Any],
+    extra_role: str = "",
+    rel_paths: list[str] | None = None,
+    tasks: list[dict[str, str]] | None = None,
+) -> str:
     base = str(cfg.get("system_prompt") or "").strip()
-    memory = read_workspace_memory(cfg)
+    ws = Path(cfg["workspace"]).resolve()
+    hierarchy = load_instruction_hierarchy(BASE_DIR, ws, rel_paths=rel_paths)
     chunks = [base] if base else []
-    if memory:
-        chunks.append(f"# Workspace Memory (RELAY.md)\n{memory}")
+    if hierarchy:
+        chunks.append(f"# Instruction Hierarchy (RELAY.md)\n{hierarchy}")
+    task_txt = format_tasks_prompt(tasks or [])
+    if task_txt:
+        chunks.append(task_txt)
     if extra_role:
         chunks.append(f"# Active Role Instructions\n{extra_role}")
     return "\n\n".join(chunks).strip()
@@ -519,9 +578,28 @@ def _execute_tool_live(
     context: dict[str, Any] | None,
     emit: Callable[[dict[str, Any]], None] | None,
 ) -> dict[str, Any]:
-    """Execute a tool, streaming run_command stdout/stderr live line-by-line via SSE."""
+    """Execute a tool (or plugin), running pre_tool / post_write hooks and streaming shell output."""
+    hooks_cfg = load_hooks(HOOKS_PATH)
+    rel_path = str(args.get("path") or "")
+    pre_results = run_hooks("pre_tool", hooks_cfg, workspace, {"tool": name, "path": rel_path})
+    failed_pre = [h for h in pre_results if not h["ok"]]
+    if failed_pre:
+        return {"ok": False, "error": f"Blocked by pre_tool hook '{failed_pre[0]['name']}': {failed_pre[0]['output']}", "hooks": pre_results}
+
+    if name.startswith("plugin_"):
+        plug_res = execute_custom_tool(name, args, load_plugins(PLUGINS_PATH), workspace)
+        if plug_res is not None:
+            return plug_res
+
     if name != "run_command" or emit is None:
-        return execute_tool(name, args, workspace, lock_to_workspace, context=context)
+        res = execute_tool(name, args, workspace, lock_to_workspace, context=context)
+        if res.get("ok", True) and name in ("write_file", "edit_file"):
+            post = run_hooks("post_write", hooks_cfg, workspace, {"tool": name, "path": rel_path})
+            if post:
+                res["hooks"] = post
+                for h in post:
+                    backend_log("TOOL" if h["ok"] else "ERR", f"hook:{h['name']} ({rel_path}) -> {'OK' if h['ok'] else h['output'][:100]}")
+        return res
 
     command = str(args.get("command") or "").strip()
     if not command:
@@ -823,6 +901,8 @@ class AgentState:
         self.gemini_history: list[dict[str, Any]] = []
         self.openai_history: list[dict[str, Any]] = []
         self.ui_log: list[dict[str, Any]] = []
+        self.tasks: list[dict[str, str]] = []
+        self.touched_paths: list[str] = []
         self.pending: dict[str, Any] | None = None
         self.is_running: bool = False
         self._load_or_init_active_session()
@@ -843,6 +923,8 @@ class AgentState:
         self.gemini_history = []
         self.openai_history = []
         self.ui_log = []
+        self.tasks = []
+        self.touched_paths = []
         self.pending = None
         if save:
             self.save_session()
@@ -862,6 +944,7 @@ class AgentState:
             "session_tokens": self.session_tokens,
             "gemini_history": self.gemini_history,
             "openai_history": self.openai_history,
+            "tasks": self.tasks,
             "ui_log": self.ui_log[-250:],
         }
         self._session_path(self.session_id).write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -879,6 +962,8 @@ class AgentState:
         self.session_tokens = int(data.get("session_tokens") or 0)
         self.gemini_history = list(data.get("gemini_history") or [])
         self.openai_history = list(data.get("openai_history") or [])
+        self.tasks = normalize_tasks(data.get("tasks") or [])
+        self.touched_paths = []
         self.ui_log = list(data.get("ui_log") or [])
         self.pending = None
         ACTIVE_SESSION_FILE.write_text(self.session_id, encoding="utf-8")
@@ -922,6 +1007,7 @@ class AgentState:
             "title": self.title,
             "session_tokens": self.session_tokens,
             "ui_log": self.ui_log,
+            "tasks": self.tasks,
             "usage": self.usage.summary(self.session_tokens),
             "pending": (
                 {
@@ -968,26 +1054,66 @@ class AgentState:
             summary["session_tokens"] = self.session_tokens
             self._emit(emit, {"type": "usage", "usage": summary})
 
+    def _drain_steering(self, is_gemini: bool, emit: Callable[[dict[str, Any]], None] | None) -> list[str]:
+        with _STEER_LOCK:
+            notes = list(_STEER_QUEUE)
+            _STEER_QUEUE.clear()
+        for note in notes:
+            txt = f"[Mid-run Steering Note from User]\n{note}"
+            self.ui_log.append({"type": "user", "text": f"[Steer] {note}"})
+            self._emit(emit, {"type": "steer", "text": note})
+            if is_gemini:
+                self.gemini_history.append({"role": "user", "parts": [{"text": txt}]})
+            else:
+                self.openai_history.append({"role": "user", "content": txt})
+            backend_log("MODEL", f"Applied mid-run steering note: {note[:80]}")
+        return notes
+
+    def _maybe_auto_compact(self, emit: Callable[[dict[str, Any]], None] | None, threshold: int = 120000) -> None:
+        if estimate_history_chars(self.gemini_history, self.openai_history) <= threshold:
+            return
+        res = compact_histories(self.gemini_history, self.openai_history, self.ui_log, keep_last=6)
+        backend_log("MODEL", f"Auto-compacted context ({res['before_chars']} -> {res['after_chars']} chars)")
+        self._emit(emit, {"type": "focus", "text": f"Context auto-compacted (saved {res['saved_chars']:,} chars)"})
+
+    def _fallback_config(self) -> tuple[dict[str, Any], str] | None:
+        cfg = self.config
+        cur = str(cfg.get("provider") or "gemini")
+        if cur == "nvidia":
+            gem_key = str(cfg.get("api_key") or os.environ.get("GEMINI_API_KEY") or "").strip()
+            if gem_key:
+                return ({**cfg, "provider": "gemini", "model": "gemini-3.5-flash-lite", "api_key": gem_key}, "gemini/gemini-3.5-flash-lite")
+        elif cur == "gemini":
+            nv_key = str(cfg.get("nvidia_api_key") or os.environ.get("NVIDIA_API_KEY") or "").strip()
+            if nv_key:
+                return ({**cfg, "provider": "nvidia", "model": "nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia_api_key": nv_key}, "nvidia/nemotron-3.5-lightning-30b-a3b")
+        return None
+
+    def _is_retryable_err(self, exc: Exception) -> bool:
+        s = str(exc).lower()
+        return any(tok in s for tok in ("429", "500", "502", "503", "504", "timed out", "timeout", "temporarily unavailable", "connection reset", "eof"))
+
     def _call_gemini(
         self,
         extra_role: str = "",
         emit: Callable[[dict[str, Any]], None] | None = None,
         allow_stream: bool = True,
+        cfg_override: dict[str, Any] | None = None,
+        history_override: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        cfg = self.config
+        cfg = cfg_override or self.config
         api_key = effective_api_key(cfg)
         if not api_key:
             raise RuntimeError("Missing API key. Open Settings and add your Gemini API key (or set GEMINI_API_KEY).")
         model = str(cfg["model"]).strip() or "gemini-3.5-flash-lite"
         payload: dict[str, Any] = {
-            "contents": self.gemini_history,
-            "tools": gemini_tool_declarations(),
+            "contents": history_override if history_override is not None else self.gemini_history,
+            "tools": _all_gemini_tools(),
         }
-        sys_prompt = effective_system_prompt(cfg, extra_role=extra_role)
+        sys_prompt = effective_system_prompt(cfg, extra_role=extra_role, rel_paths=self.touched_paths, tasks=self.tasks)
         if sys_prompt:
             payload["system_instruction"] = {"parts": [{"text": sys_prompt}]}
 
-        # Use real-time token streaming when emitting SSE and _http_post_json isn't monkeypatched in tests
         if emit is not None and allow_stream and _http_post_json is _ORIGINAL_HTTP_POST_JSON:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model, safe='.-_')}:streamGenerateContent?alt=sse"
             return _http_stream_gemini(
@@ -1001,12 +1127,39 @@ class AgentState:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model, safe='.-_')}:generateContent"
         return _http_post_json(url, payload, {"x-goog-api-key": api_key})
 
+    def _call_gemini_resilient(self, extra_role: str = "", emit: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return self._call_gemini(extra_role=extra_role, emit=emit)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if not self._is_retryable_err(exc) or _CANCEL_EVENT.is_set():
+                    break
+                delay = 1.0 * (2 ** attempt)
+                backend_log("ERR", f"Gemini retry {attempt+1}/2 in {delay:.0f}s: {str(exc)[:100]}")
+                self._emit(emit, {"type": "focus", "text": f"Transient error — retrying in {delay:.0f}s ({attempt+1}/2)..."})
+                time.sleep(delay)
+        fb = self._fallback_config()
+        if fb and self._is_retryable_err(last_exc or RuntimeError("")):
+            fb_cfg, fb_label = fb
+            backend_log("MODEL", f"Fallback -> {fb_label}")
+            self._emit(emit, {"type": "focus", "text": f"Falling back to {fb_label}..."})
+            summary_txt = "\n".join(str(p.get("text", "")) for m in self.gemini_history[-6:] for p in (m.get("parts") or []) if isinstance(p, dict) and p.get("text"))
+            fb_data = self._call_openai(extra_role=extra_role, emit=emit, cfg_override=fb_cfg, messages_override=[{"role": "user", "content": summary_txt or "Continue."}])
+            choice_msg = ((fb_data.get("choices") or [{}])[0]).get("message") or {}
+            return {"candidates": [{"content": {"parts": [{"text": str(choice_msg.get("content") or "Done.")}]}}], "usage": fb_data.get("usage")}
+        raise last_exc or RuntimeError("Model call failed")
+
     def _call_openai(
         self,
         extra_role: str = "",
         emit: Callable[[dict[str, Any]], None] | None = None,
+        cfg_override: dict[str, Any] | None = None,
+        messages_override: list[dict[str, Any]] | None = None,
+        tools_override: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        cfg = self.config
+        cfg = cfg_override or self.config
         if cfg.get("provider") == "nvidia":
             base_url = "https://integrate.api.nvidia.com/v1"
             default_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
@@ -1025,17 +1178,19 @@ class AgentState:
                 else "Missing API key. Open Settings and add your API key (or set OPENAI_API_KEY)."
             )
         messages = []
-        sys_prompt = effective_system_prompt(cfg, extra_role=extra_role)
+        sys_prompt = effective_system_prompt(cfg, extra_role=extra_role, rel_paths=self.touched_paths, tasks=self.tasks)
         if sys_prompt:
             messages.append({"role": "system", "content": sys_prompt})
-        messages.extend(self.openai_history)
+        messages.extend(messages_override if messages_override is not None else self.openai_history)
         model_name = str(cfg["model"]).strip() or default_model
         payload: dict[str, Any] = {
             "model": model_name,
             "messages": messages,
-            "tools": openai_tool_declarations(),
-            "tool_choice": "auto",
         }
+        use_tools = tools_override if tools_override is not None else _all_openai_tools()
+        if use_tools:
+            payload["tools"] = use_tools
+            payload["tool_choice"] = "auto"
         if emit is not None and _http_post_json is _ORIGINAL_HTTP_POST_JSON:
             return _http_stream_openai(
                 url,
@@ -1045,6 +1200,31 @@ class AgentState:
                 on_thought=lambda th: self._emit(emit, {"type": "thought_delta", "text": th}),
             )
         return _http_post_json(url, payload, headers)
+
+    def _call_openai_resilient(self, extra_role: str = "", emit: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return self._call_openai(extra_role=extra_role, emit=emit)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if not self._is_retryable_err(exc) or _CANCEL_EVENT.is_set():
+                    break
+                delay = 1.0 * (2 ** attempt)
+                backend_log("ERR", f"Model retry {attempt+1}/2 in {delay:.0f}s: {str(exc)[:100]}")
+                self._emit(emit, {"type": "focus", "text": f"Transient error — retrying in {delay:.0f}s ({attempt+1}/2)..."})
+                time.sleep(delay)
+        fb = self._fallback_config()
+        if fb and self._is_retryable_err(last_exc or RuntimeError("")):
+            fb_cfg, fb_label = fb
+            backend_log("MODEL", f"Fallback -> {fb_label}")
+            self._emit(emit, {"type": "focus", "text": f"Falling back to {fb_label}..."})
+            recent = "\n".join(f"{m.get('role')}: {str(m.get('content') or '')[:800]}" for m in self.openai_history[-6:] if m.get("content"))
+            fb_data = self._call_gemini(extra_role=extra_role, emit=emit, cfg_override=fb_cfg, history_override=[{"role": "user", "parts": [{"text": recent or "Continue."}]}])
+            parts = ((fb_data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            txt = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought"))
+            return {"choices": [{"message": {"role": "assistant", "content": txt or "Done."}}], "usageMetadata": fb_data.get("usageMetadata")}
+        raise last_exc or RuntimeError("Model call failed")
 
     def _emit(self, emit: Callable[[dict[str, Any]], None] | None, item: dict[str, Any]) -> None:
         if emit is not None:
@@ -1071,12 +1251,14 @@ class AgentState:
         while unlimited or steps_used < max_steps:
             if _CANCEL_EVENT.is_set():
                 return {"status": "done", "reply": "Stopped.", "events": events, "cancelled": True, "session_id": self.session_id, "usage": self.usage.summary(self.session_tokens)}
+            self._drain_steering(True, emit)
+            self._maybe_auto_compact(emit)
             steps_used += 1
             model_t0 = time.monotonic()
             model_name = str(cfg.get("model") or "gemini")
             self._emit(emit, {"type": "focus", "text": f"Step {steps_used}/{max_lbl} · Thinking ({model_name})..."})
             backend_log("MODEL", f"POST {model_name} (step {steps_used}/{max_lbl})")
-            data = self._call_gemini(extra_role=extra_role, emit=emit)
+            data = self._call_gemini_resilient(extra_role=extra_role, emit=emit)
             model_ms = int((time.monotonic() - model_t0) * 1000)
             backend_log("MODEL", f"<- {model_name} responded in {model_ms}ms")
             self._record_usage_from_response(data, emit)
@@ -1115,7 +1297,18 @@ class AgentState:
                 fc = part["functionCall"]
                 name = str(fc.get("name", ""))
                 args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                if requires_confirmation(name, confirm):
+                if args.get("path"):
+                    self.touched_paths.append(str(args["path"]))
+                perm = evaluate_permission(name, args, load_permissions(PERMISSIONS_PATH), confirm)
+                if perm == "deny":
+                    result = {"ok": False, "error": f"Denied by permissions.json policy for {name}"}
+                    ev = {"tool": name, "args": args, "result": result, "duration_ms": 0}
+                    events.append(ev)
+                    self.ui_log.append({"type": "tool", "event": ev})
+                    self._emit(emit, {"type": "tool", "event": ev})
+                    responses.append({"functionResponse": {"name": name, "response": {"output": result}}})
+                    continue
+                if perm == "ask":
                     approval_id = secrets.token_urlsafe(12)
                     self.pending = {
                         "id": approval_id,
@@ -1182,12 +1375,14 @@ class AgentState:
         while unlimited or steps_used < max_steps:
             if _CANCEL_EVENT.is_set():
                 return {"status": "done", "reply": "Stopped.", "events": events, "cancelled": True, "session_id": self.session_id, "usage": self.usage.summary(self.session_tokens)}
+            self._drain_steering(False, emit)
+            self._maybe_auto_compact(emit)
             steps_used += 1
             model_t0 = time.monotonic()
             model_name = str(cfg.get("model") or cfg.get("provider") or "model")
             self._emit(emit, {"type": "focus", "text": f"Step {steps_used}/{max_lbl} · Thinking ({model_name})..."})
             backend_log("MODEL", f"POST {model_name} (step {steps_used}/{max_lbl})")
-            data = self._call_openai(extra_role=extra_role, emit=emit)
+            data = self._call_openai_resilient(extra_role=extra_role, emit=emit)
             model_ms = int((time.monotonic() - model_t0) * 1000)
             backend_log("MODEL", f"<- {model_name} responded in {model_ms}ms")
             self._record_usage_from_response(data, emit)
@@ -1225,7 +1420,18 @@ class AgentState:
                 except json.JSONDecodeError:
                     args = {}
 
-                if requires_confirmation(name, confirm):
+                if args.get("path"):
+                    self.touched_paths.append(str(args["path"]))
+                perm = evaluate_permission(name, args, load_permissions(PERMISSIONS_PATH), confirm)
+                if perm == "deny":
+                    result = {"ok": False, "error": f"Denied by permissions.json policy for {name}"}
+                    ev = {"tool": name, "args": args, "result": result, "duration_ms": 0}
+                    events.append(ev)
+                    self.ui_log.append({"type": "tool", "event": ev})
+                    self._emit(emit, {"type": "tool", "event": ev})
+                    self.openai_history.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(result)})
+                    continue
+                if perm == "ask":
                     approval_id = secrets.token_urlsafe(12)
                     self.pending = {
                         "id": approval_id,
@@ -1319,8 +1525,23 @@ class AgentState:
         _CANCEL_EVENT.clear()
         self.is_running = True
         try:
+            if message.strip().lower() == "/compact":
+                comp = compact_histories(self.gemini_history, self.openai_history, self.ui_log, keep_last=4)
+                reply = f"Compacted context: **{comp['before_chars']:,} → {comp['after_chars']:,} chars** (saved {comp['saved_chars']:,}).\n\n{comp['summary']}"
+                self.ui_log.append({"type": "user", "text": "/compact"})
+                self.ui_log.append({"type": "agent", "text": reply})
+                self.save_session()
+                return {"status": "done", "reply": reply, "events": [], "session_id": self.session_id, "usage": self.usage.summary(self.session_tokens)}
+
             expanded = expand_slash_skill(self.config, message)
             full_text, gemini_parts, openai_content_parts, attached_paths = self._build_user_payload(expanded, attachments)
+            self.touched_paths.extend(attached_paths)
+
+            if not self.ui_log:
+                sh = run_hooks("session_start", load_hooks(HOOKS_PATH), Path(self.config["workspace"]).resolve(), {"event": "session_start"})
+                ctx_lines = [f"[{h['name']}] {h['output']}" for h in sh if h.get("output")]
+                if ctx_lines:
+                    full_text = "\n".join(ctx_lines) + "\n\n" + full_text
 
             if self.title == "New Session" and not self.ui_log:
                 self.title = message.replace("\n", " ")[:48] or "Session"
@@ -1329,6 +1550,8 @@ class AgentState:
 
             if mode == "team":
                 return self._run_team_pipeline(full_text, gemini_parts, openai_content_parts, emit)
+            if mode == "parallel":
+                return self._run_parallel_subagents(full_text, emit)
 
             events: list[dict[str, Any]] = []
             if self.config["provider"] == "gemini":
@@ -1403,6 +1626,55 @@ class AgentState:
         self.ui_log.append({"type": "agent", "text": final_reply})
         self.save_session()
         return {"status": "done", "reply": final_reply, "events": events, "session_id": self.session_id, "usage": self.usage.summary(self.session_tokens)}
+
+    def _run_parallel_subagents(
+        self,
+        full_text: str,
+        emit: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
+        """Run 4 specialized subagents (Security, Tester, Docs, Optimizer) concurrently."""
+        specialists = [
+            ("Security", "You are the SECURITY reviewer subagent. Identify concrete security risks, secret leaks, input validation gaps, and safe fixes in <=6 bullets."),
+            ("Tester", "You are the TESTER subagent. List concrete unit/boundary/fault test cases and verification commands needed in <=6 bullets."),
+            ("Docs", "You are the DOCS subagent. Provide concise documentation/architecture summary and API notes in <=6 bullets."),
+            ("Optimizer", "You are the OPTIMIZER subagent. Identify concrete performance, reliability, and simplification improvements in <=6 bullets."),
+        ]
+        is_gemini = self.config["provider"] == "gemini"
+        ws = Path(self.config["workspace"]).resolve()
+        ws_files = sorted(str(p.relative_to(ws)).replace("\\", "/") for p in ws.rglob("*") if p.is_file() and "__pycache__" not in p.parts)[:30]
+        shared_ctx = f"Task:\n{full_text}\n\nWorkspace files ({len(ws_files)}): {', '.join(ws_files)}"
+        self._emit(emit, {"type": "focus", "text": "Parallel subagents: Security · Tester · Docs · Optimizer..."})
+        backend_log("MODEL", "Parallel subagents spawned (4 workers)")
+
+        def _worker(role: str, sys_role: str) -> tuple[str, str]:
+            try:
+                if is_gemini:
+                    data = self._call_gemini(extra_role=sys_role, emit=None, allow_stream=False, history_override=[{"role": "user", "parts": [{"text": shared_ctx}]}])
+                    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                    txt = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")).strip()
+                else:
+                    data = self._call_openai(extra_role=sys_role, emit=None, messages_override=[{"role": "user", "content": shared_ctx}], tools_override=[])
+                    msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+                    txt = str(msg.get("content") or "").strip()
+                return role, txt or "(no output)"
+            except Exception as exc:  # noqa: BLE001
+                return role, f"Error: {exc}"
+
+        results: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_worker, r, p) for r, p in specialists]
+            for fut in as_completed(futs):
+                role, txt = fut.result()
+                results[role] = txt
+                self.ui_log.append({"type": "stage", "role": f"Parallel · {role}", "text": txt})
+                self._emit(emit, {"type": "stage", "role": f"Parallel · {role}"})
+                self._emit(emit, {"type": "stage_done", "role": f"Parallel · {role}", "text": txt})
+
+        ordered = [f"### {r}\n{results.get(r, '')}" for r, _ in specialists]
+        final_reply = "## Parallel Subagent Report\n\n" + "\n\n".join(ordered)
+        self.ui_log.append({"type": "agent", "text": final_reply})
+        self.save_session()
+        return {"status": "done", "reply": final_reply, "events": [], "session_id": self.session_id, "usage": self.usage.summary(self.session_tokens)}
 
     def handle_approval(
         self,
@@ -1719,6 +1991,19 @@ class ExecutorHandler(BaseHTTPRequestHandler):
         if path == "/api/schedules":
             self._send_json(HTTPStatus.OK, {"schedules": SCHEDULER.list_tasks()})
             return
+        if path == "/api/permissions":
+            self._send_json(HTTPStatus.OK, load_permissions(PERMISSIONS_PATH))
+            return
+        if path == "/api/hooks":
+            self._send_json(HTTPStatus.OK, load_hooks(HOOKS_PATH))
+            return
+        if path == "/api/plugins":
+            self._send_json(HTTPStatus.OK, load_plugins(PLUGINS_PATH))
+            return
+        if path == "/api/tasks":
+            with _LOCK:
+                self._send_json(HTTPStatus.OK, {"tasks": STATE.tasks})
+            return
         if path == "/api/git/status":
             with _LOCK:
                 ws = Path(STATE.config["workspace"]).resolve()
@@ -1880,7 +2165,58 @@ class ExecutorHandler(BaseHTTPRequestHandler):
 
         if path == "/api/stop":
             _CANCEL_EVENT.set()
+            ws = Path(STATE.config["workspace"]).resolve()
+            run_hooks("on_stop", load_hooks(HOOKS_PATH), ws, {"event": "on_stop"})
             self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
+        if path == "/api/steer":
+            note = str(body.get("message") or "").strip()
+            if not note:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Steering message cannot be empty"})
+                return
+            with _STEER_LOCK:
+                _STEER_QUEUE.append(note)
+            backend_log("MODEL", f"Queued steering note: {note[:100]}")
+            self._send_json(HTTPStatus.OK, {"ok": True, "queued": len(_STEER_QUEUE)})
+            return
+
+        if path == "/api/compact":
+            with _LOCK:
+                comp = compact_histories(STATE.gemini_history, STATE.openai_history, STATE.ui_log, keep_last=4)
+                STATE.save_session()
+            self._send_json(HTTPStatus.OK, comp)
+            return
+
+        if path == "/api/permissions":
+            if isinstance(body, dict):
+                save_orch_json(PERMISSIONS_PATH, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "permissions": body})
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"})
+            return
+
+        if path == "/api/hooks":
+            if isinstance(body, dict):
+                save_orch_json(HOOKS_PATH, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "hooks": body})
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"})
+            return
+
+        if path == "/api/plugins":
+            if isinstance(body, dict):
+                save_orch_json(PLUGINS_PATH, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "plugins": body})
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"})
+            return
+
+        if path == "/api/tasks":
+            with _LOCK:
+                STATE.tasks = normalize_tasks(body.get("tasks") if isinstance(body, dict) else [])
+                STATE.save_session()
+                self._send_json(HTTPStatus.OK, {"ok": True, "tasks": STATE.tasks})
             return
 
         if path == "/api/terminal":
