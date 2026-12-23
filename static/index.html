@@ -528,6 +528,18 @@
           </div>
           <textarea id="pluginsEditor" style="width:100%;min-height:76px;padding:6px 8px;border-radius:7px;background:#04070d;color:var(--text);font-family:var(--mono);font-size:10.5px;border:1px solid rgba(196,214,255,0.14);outline:none;"></textarea>
         </div>
+        <div class="card-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="color:var(--accent);font-size:11.5px;">Semantic Cache &amp; MCP</strong>
+            <button id="clearCacheBtn" class="mini-btn">Clear Cache</button>
+          </div>
+          <div id="cacheStatsLabel" class="hint">Cache: 0 entries</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+            <span class="hint">mcp_servers.json (stdio JSON-RPC)</span>
+            <button id="saveMcpBtn" class="mini-btn primary">Save</button>
+          </div>
+          <textarea id="mcpEditor" style="width:100%;min-height:68px;padding:6px 8px;border-radius:7px;background:#04070d;color:var(--text);font-family:var(--mono);font-size:10.5px;border:1px solid rgba(196,214,255,0.14);outline:none;"></textarea>
+        </div>
       </div>
 
       <div id="logPanel" class="mirror-body" style="display:none;"></div>
@@ -1835,11 +1847,13 @@
   }
   async function loadOrch() {
     try {
-      const [tk, pm, hk, pl] = await Promise.all([api("/api/tasks"), api("/api/permissions"), api("/api/hooks"), api("/api/plugins")]);
+      const [tk, pm, hk, pl, cc, mc] = await Promise.all([api("/api/tasks"), api("/api/permissions"), api("/api/hooks"), api("/api/plugins"), api("/api/cache"), api("/api/mcp")]);
       renderTasks(tk.tasks || []);
       $("permsEditor").value = JSON.stringify(pm, null, 2);
       $("hooksEditor").value = JSON.stringify(hk, null, 2);
       $("pluginsEditor").value = JSON.stringify(pl, null, 2);
+      $("cacheStatsLabel").textContent = `Cache: ${cc.entries || 0} entries (threshold ${cc.threshold || 0.88})`;
+      $("mcpEditor").value = JSON.stringify(mc, null, 2);
     } catch (_) {}
   }
   if ($("addTaskBtn")) $("addTaskBtn").onclick = async () => {
@@ -1861,6 +1875,12 @@
   };
   if ($("savePluginsBtn")) $("savePluginsBtn").onclick = async () => {
     try { await api("/api/plugins", "POST", JSON.parse($("pluginsEditor").value)); setStatus("ok", "Plugins saved"); } catch (e) { alert("Invalid JSON: " + e.message); }
+  };
+  if ($("clearCacheBtn")) $("clearCacheBtn").onclick = async () => {
+    const r = await api("/api/cache/clear", "POST", {}); $("cacheStatsLabel").textContent = `Cache: ${r.entries || 0} entries (threshold ${r.threshold || 0.88})`;
+  };
+  if ($("saveMcpBtn")) $("saveMcpBtn").onclick = async () => {
+    try { await api("/api/mcp", "POST", JSON.parse($("mcpEditor").value)); setStatus("ok", "MCP config saved"); } catch (e) { alert("Invalid JSON: " + e.message); }
   };
 
   loadConfig();

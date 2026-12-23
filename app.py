@@ -58,6 +58,15 @@ from orchestration import (
     save_json as save_orch_json,
 )
 from vv_tools import analyze_log_file, decode_can_signal, decode_uds
+from pipeline import (
+    SemanticCache,
+    format_rag_prompt,
+    load_mcp_servers,
+    mcp_call_stdio,
+    retrieve_rag_context,
+    route_model_config,
+    verify_output,
+)
 from tools import (
     apply_undo,
     execute_tool,
@@ -79,6 +88,9 @@ SCHEDULES_PATH = BASE_DIR / "schedules.json"
 PERMISSIONS_PATH = BASE_DIR / "permissions.json"
 HOOKS_PATH = BASE_DIR / "hooks.json"
 PLUGINS_PATH = BASE_DIR / "plugins.json"
+CACHE_PATH = BASE_DIR / "cache.json"
+MCP_PATH = BASE_DIR / "mcp_servers.json"
+SEMANTIC_CACHE = SemanticCache(CACHE_PATH)
 SESSIONS_DIR = BASE_DIR / "sessions"
 ACTIVE_SESSION_FILE = SESSIONS_DIR / "_active.txt"
 DEFAULT_WORKSPACE = BASE_DIR / "workspace"
@@ -1536,9 +1548,33 @@ class AgentState:
             expanded = expand_slash_skill(self.config, message)
             full_text, gemini_parts, openai_content_parts, attached_paths = self._build_user_payload(expanded, attachments)
             self.touched_paths.extend(attached_paths)
+            ws = Path(self.config["workspace"]).resolve()
+
+            # 1. Semantic Cache lookup (direct read-only Q&A, 0 tokens on hit)
+            use_cache = bool(self.config.get("semantic_cache", True))
+            if mode == "direct" and use_cache and not attached_paths:
+                hit = SEMANTIC_CACHE.lookup(message, has_attachments=False)
+                if hit:
+                    checked = verify_output(str(hit.get("reply") or ""), ws, [])
+                    reply = checked["sanitized"]
+                    if self.title == "New Session" and not self.ui_log:
+                        self.title = message.replace("\n", " ")[:48] or "Session"
+                    self.ui_log.append({"type": "user", "text": message})
+                    self.ui_log.append({"type": "agent", "text": reply, "metrics": {"cache_hit": True, "score": hit["score"], "steps": 0, "tools": 0, "elapsed_ms": 1}})
+                    self.save_session()
+                    self._emit(emit, {"type": "focus", "text": f"Semantic cache hit (sim={hit['score']}) · 0 tokens"})
+                    backend_log("MODEL", f"CACHE HIT sim={hit['score']} for: {message[:70]}")
+                    return {"status": "done", "reply": reply, "events": [], "cache_hit": True, "session_id": self.session_id, "usage": self.usage.summary(self.session_tokens)}
+
+            # 2. Local RAG & Episodic Session Store retrieval
+            rag_hits = retrieve_rag_context(message, ws, sessions_dir=SESSIONS_DIR, top_k=3)
+            if rag_hits:
+                rag_block = format_rag_prompt(rag_hits)
+                full_text = f"{full_text}\n\n{rag_block}"
+                backend_log("MODEL", f"RAG injected {len(rag_hits)} snippet(s): {', '.join(h['source'] for h in rag_hits)}")
 
             if not self.ui_log:
-                sh = run_hooks("session_start", load_hooks(HOOKS_PATH), Path(self.config["workspace"]).resolve(), {"event": "session_start"})
+                sh = run_hooks("session_start", load_hooks(HOOKS_PATH), ws, {"event": "session_start"})
                 ctx_lines = [f"[{h['name']}] {h['output']}" for h in sh if h.get("output")]
                 if ctx_lines:
                     full_text = "\n".join(ctx_lines) + "\n\n" + full_text
@@ -1553,15 +1589,56 @@ class AgentState:
             if mode == "parallel":
                 return self._run_parallel_subagents(full_text, emit)
 
-            events: list[dict[str, Any]] = []
-            if self.config["provider"] == "gemini":
-                self.gemini_history.append({"role": "user", "parts": [{"text": full_text}] + gemini_parts})
-                return self.run_gemini_loop(events, emit=emit)
-            if openai_content_parts:
-                self.openai_history.append({"role": "user", "content": [{"type": "text", "text": full_text}] + openai_content_parts})
-            else:
-                self.openai_history.append({"role": "user", "content": full_text})
-            return self.run_openai_loop(events, emit=emit)
+            # 3. Complexity Router (fast vs reasoning model)
+            saved_cfg = self.config
+            routed_cfg, tier, route_label = route_model_config(saved_cfg, message, bool(attached_paths), enabled=bool(saved_cfg.get("auto_route", False)))
+            if routed_cfg is not saved_cfg:
+                self._emit(emit, {"type": "focus", "text": f"Router: {route_label}"})
+                backend_log("MODEL", f"Router: {route_label}")
+                self.config = routed_cfg
+
+            try:
+                events: list[dict[str, Any]] = []
+                if self.config["provider"] == "gemini":
+                    self.gemini_history.append({"role": "user", "parts": [{"text": full_text}] + gemini_parts})
+                    res = self.run_gemini_loop(events, emit=emit)
+                else:
+                    if openai_content_parts:
+                        self.openai_history.append({"role": "user", "content": [{"type": "text", "text": full_text}] + openai_content_parts})
+                    else:
+                        self.openai_history.append({"role": "user", "content": full_text})
+                    res = self.run_openai_loop(events, emit=emit)
+
+                # 4. Output Guardrails & Verification Gate (with 1 self-correction pass)
+                if res.get("status") == "done" and not res.get("cancelled"):
+                    checked = verify_output(str(res.get("reply") or ""), ws, res.get("events") or [])
+                    if not checked["ok"]:
+                        issues_str = "; ".join(checked["issues"])
+                        backend_log("ERR", f"Guardrail failed: {issues_str}")
+                        fix_prompt = f"[Output Verification Failed] Issues: {issues_str}. Fix them and provide a corrected verified response."
+                        if self.config["provider"] == "gemini":
+                            self.gemini_history.append({"role": "user", "parts": [{"text": fix_prompt}]})
+                            res = self.run_gemini_loop(events, emit=emit)
+                        else:
+                            self.openai_history.append({"role": "user", "content": fix_prompt})
+                            res = self.run_openai_loop(events, emit=emit)
+                        checked = verify_output(str(res.get("reply") or ""), ws, res.get("events") or [])
+                    res["reply"] = checked["sanitized"]
+                    res["guardrails"] = {"ok": checked["ok"], "issues": checked["issues"], "tier": tier, "rag_hits": len(rag_hits)}
+                    if self.ui_log and self.ui_log[-1].get("type") == "agent":
+                        self.ui_log[-1]["text"] = checked["sanitized"]
+                        self.save_session()
+                    if use_cache:
+                        SEMANTIC_CACHE.store(
+                            message,
+                            checked["sanitized"],
+                            model=str(self.config.get("model") or ""),
+                            has_attachments=bool(attached_paths),
+                            had_tools=bool(res.get("events")),
+                        )
+                return res
+            finally:
+                self.config = saved_cfg
         finally:
             self.is_running = False
 
@@ -2000,6 +2077,12 @@ class ExecutorHandler(BaseHTTPRequestHandler):
         if path == "/api/plugins":
             self._send_json(HTTPStatus.OK, load_plugins(PLUGINS_PATH))
             return
+        if path == "/api/cache":
+            self._send_json(HTTPStatus.OK, SEMANTIC_CACHE.stats())
+            return
+        if path == "/api/mcp":
+            self._send_json(HTTPStatus.OK, load_mcp_servers(MCP_PATH))
+            return
         if path == "/api/tasks":
             with _LOCK:
                 self._send_json(HTTPStatus.OK, {"tasks": STATE.tasks})
@@ -2210,6 +2293,37 @@ class ExecutorHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "plugins": body})
             else:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"})
+            return
+
+        if path == "/api/cache/clear":
+            SEMANTIC_CACHE.clear()
+            self._send_json(HTTPStatus.OK, {"ok": True, **SEMANTIC_CACHE.stats()})
+            return
+
+        if path == "/api/rag/search":
+            q = str(body.get("query") or "").strip()
+            ws = Path(STATE.config["workspace"]).resolve()
+            hits = retrieve_rag_context(q, ws, sessions_dir=SESSIONS_DIR, top_k=5)
+            self._send_json(HTTPStatus.OK, {"ok": True, "hits": hits})
+            return
+
+        if path == "/api/mcp":
+            if isinstance(body, dict):
+                save_orch_json(MCP_PATH, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "mcp": body})
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"})
+            return
+
+        if path == "/api/mcp/call":
+            cmd = body.get("command")
+            method = str(body.get("method") or "tools/list")
+            params = body.get("params") if isinstance(body.get("params"), dict) else {}
+            if not isinstance(cmd, list) or not cmd:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "command must be a non-empty list"})
+                return
+            res = mcp_call_stdio([str(c) for c in cmd], method, params)
+            self._send_json(HTTPStatus.OK, res)
             return
 
         if path == "/api/tasks":

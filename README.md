@@ -1,62 +1,62 @@
-# Relay 2.0
+# Relay 2.0 — Automotive V&V Edition
 
-A **zero-dependency**, single-folder local agentic AI workspace built purely on Python's standard library — featuring a dark frosted-glass UI for **desktop & PIN-protected mobile browsers**, multi-provider model switching, live token & shell streaming, workspace tools, diffs & undo, embedded terminal, test runner, and two-way voice.
+[![Relay 2.0 Tests](https://github.com/Abhay4661/Relay-2.0/actions/workflows/tests.yml/badge.svg)](https://github.com/Abhay4661/Relay-2.0/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Architecture
+A **zero-dependency local Python agentic AI workspace** (`stdlib` + single-file frosted-glass UI for PC & mobile) designed for fast, transparent coding, research, and **Automotive V&V** workflows (UDS ISO 14229, CAN/CAN-FD, CAPL, HIL log analysis, ASPICE).
+
+---
+
+## Agentic Architecture
 
 ```mermaid
-flowchart LR
-  UI["Single-file Frosted-Glass UI (PC & Mobile)"]
-  SRV["app.py (Python stdlib HTTP + SSE)"]
-  SCH["scheduler.py (Background Cron/Interval)"]
-  TLS["tools.py (Files, Shell, Web, Office, Git, Undo)"]
-  LLM["Gemini / NVIDIA NIM / OpenAI / Ollama"]
-  WS["workspace/ (RELAY.md, skills/, uploads/)"]
-
-  UI <-->|"REST + SSE Streaming"| SRV
-  SRV <--> TLS
-  SRV <--> LLM
-  SCH --> SRV
-  TLS <--> WS
+flowchart TD
+    A["Receive User Input<br/>(Text, Voice, Image, PDF, Office Docs)"] --> B{"Check Semantic Cache<br/>(cache.json · cosine sim)"}
+    B -->|Cache Hit · 0 tokens| G["Enforce Output Guardrails<br/>(Secret scan, JSON & file check)"]
+    B -->|Cache Miss| C["Retrieve Memory & RAG<br/>(RELAY.md hierarchy · Workspace & Sessions)"]
+    C --> D["Route Model Complexity<br/>(Fast: Gemini Flash Lite ↔ Reasoning: NVIDIA Nemotron)"]
+    D --> E["Agentic Execution Loop<br/>(Unlimited steps · Direct / Team / Parallel · /compact · Steering)"]
+    E --> F{"Need External Action?"}
+    F -->|Action Required| T["Sandboxed Tools & Governance<br/>(permissions.json · hooks.json · plugins.json · MCP stdio)"]
+    T -->|Observations + Retry/Fallback| E
+    F -->|Complete| G
+    G --> H{"Passes Verification?"}
+    H -->|Failed · 1 self-correction pass| E
+    H -->|Verified| I["Deliver Grounded Response<br/>(Live SSE Markdown, Diffs, Undo & Telemetry)"]
 ```
 
-## Features
+---
 
-| Category | Capabilities |
-| :--- | :--- |
-| **Multi-Provider AI** | **Gemini API** (`gemini-3.5-flash-lite`), **NVIDIA NIM** (`nvidia/nemotron-3.5-lightning-30b-a3b`), and any **OpenAI-compatible / Ollama** endpoint — separate saved API keys |
-| **Real-Time UX** | Token-by-token SSE streaming (Gemini + NVIDIA/OpenAI), pulsing caret, collapsible **`Thinking`** card, live shimmer **Focus Bar**, **`Stop`** cancellation, live line-by-line shell stdout |
-| **IDE Workspace** | Markdown renderer with code copy buttons & tables, IDE-style tool cards, red/green **unified diffs** + one-click **Undo**, in-app file editor, inline image/PDF/HTML preview, **Live File Watcher** |
-| **Built-In Tools** | `list_directory`, `read_file`, `write_file`, `edit_file`, `delete_file`, `run_command`, `web_search` (Brave/Tavily/Serper + Gemini grounding + 6 keyless fallbacks), `fetch_url` |
-| **Developer Tabs** | **Tests** (auto-discover & run `test_*.py` + one-click **`Fix Failures`**), **Term** (direct workspace shell, 0 AI tokens), **Git** (`Init`, `Status`, colored `Diff`, `Commit`), **Log** (live backend console) |
-| **Automation & Memory** | **`RELAY.md`** workspace memory, built-in & custom **`/skills`**, recurring **`Auto` scheduler**, **`Team` mode** (`Planner → Builder → Verifier`) |
-| **Sessions & Uploads** | Fresh **New Chat** on refresh/restart with full history in **`Chats`**, export as **`.md` / `.html`**, drag-and-drop & `Ctrl+V` screenshot paste, multimodal images/PDFs + stdlib `.docx`/`.xlsx`/`.pptx` parsing |
-| **Mobile & Security** | Responsive bottom-tab mobile UI, **PIN-protected LAN mode**, Host/Origin CSRF checks, SSRF blocking, workspace path containment, loopback-only key/config editing, optional command approval & TLS (`cert.pem` + `key.pem`) |
+## Core Modules
+
+| Module | Purpose |
+|---|---|
+| `app.py` | Multi-threaded HTTP/SSE server, Gemini / NVIDIA NIM / OpenAI-compatible streaming, retry + auto fallback, Team & Parallel subagents, session persistence, PIN-protected LAN mode |
+| `orchestration.py` | Instruction hierarchy (`RELAY.md`), layered `permissions.json` (`deny > ask > allow`), lifecycle `hooks.json` (`post_write` auto `py_compile`), custom CLI/HTTP `plugins.json`, `/compact` compaction, persistent Task Memory |
+| `pipeline.py` | Semantic cache (`cache.json`), local RAG & episodic session search, complexity router, output guardrails + self-correction gate, minimal MCP stdio JSON-RPC 2.0 client |
+| `tools.py` | Workspace-locked file tools, unified diffs & Undo snapshots, live PowerShell/shell streaming, multi-API web search (Brave/Tavily/Serper → Gemini grounding → 6 keyless fallbacks), SSRF-guarded `fetch_url`, Office parser, Git helpers |
+| `vv_tools.py` | Automotive V&V Lab: UDS (ISO 14229) hex decoder, CAN Intel/Motorola signal calculator, ASC/TRC/CSV log analyzer |
+| `scheduler.py` | Recurring cron-style interval & daily task scheduler |
+| `static/index.html` | Single-file responsive frosted-glass UI (PC & mobile) with 4 themes, `Ctrl+K` command palette, `@file` mentions, V&V lab, Tests runner, Direct Terminal, Orch console, and two-way voice |
+
+---
 
 ## Quick Start
 
-Requires **Python 3.10+** — zero `pip install` needed.
-
 ```powershell
+# 1. Copy example config (never commit config.json!)
+copy config.example.json config.json
+
+# 2. Launch (opens on http://127.0.0.1:8765)
 python app.py
 ```
 
-Or double-click **`start.bat`** on Windows.
+Open **Settings** to paste your free Gemini API key or NVIDIA NIM key (`nvapi-...`), or point OpenAI-compatible mode at local Ollama (`http://localhost:11434/v1`).
 
-- **PC**: `http://127.0.0.1:8765`
-- **Phone (same Wi-Fi)**: URL and 6-digit **Access PIN** shown in **Settings** on PC
-
-## Configuration
-
-Copy `config.example.json` to `config.json` (or configure directly via **Settings** inside the UI):
-- **Gemini API key**: `https://aistudio.google.com/apikey` (or `GEMINI_API_KEY`)
-- **NVIDIA NIM key**: `https://build.nvidia.com/` (or `NVIDIA_API_KEY`)
-- **Optional Search API key**: Brave Search, Tavily, or Serper
-- Never commit `config.json`, `sessions/`, `usage.json`, `schedules.json`, or `workspace/` — all are excluded by `.gitignore`.
-
-## Running Tests
+## Run Tests
 
 ```powershell
+python -m py_compile app.py tools.py scheduler.py vv_tools.py orchestration.py pipeline.py
 python -m unittest discover -s tests -v
 ```
 

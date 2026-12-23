@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 import app  # noqa: E402
 import orchestration  # noqa: E402
+import pipeline  # noqa: E402
 import scheduler  # noqa: E402
 import tools  # noqa: E402
 import vv_tools  # noqa: E402
@@ -218,6 +219,45 @@ class RelayAppTest(unittest.TestCase):
         notes = st._drain_steering(True, None)
         self.assertEqual(notes, ["switch to unittest"])
         self.assertEqual(len(app._STEER_QUEUE), 0)
+
+    def test_pipeline_cache_rag_router_guardrails_mcp(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="relay_pipe_"))
+        try:
+            # 1. Semantic cache
+            sc = pipeline.SemanticCache(tmp / "cache.json", threshold=0.8)
+            sc.store("What is ISO 14229 UDS diagnostic protocol?", "UDS is Unified Diagnostic Services.", "test")
+            hit = sc.lookup("What is ISO 14229 UDS protocol?")
+            self.assertIsNotNone(hit)
+            self.assertIn("Unified Diagnostic Services", hit["reply"])
+            # Mutating prompts never hit cache
+            self.assertIsNone(sc.lookup("Write a script for ISO 14229 UDS"))
+
+            # 2. Local RAG retrieval
+            ws = tmp / "ws"
+            ws.mkdir()
+            (ws / "bcm_notes.md").write_text("Battery voltage dip below 9V triggers 200ms debounce protection for smart headlights.", encoding="utf-8")
+            hits = pipeline.retrieve_rag_context("smart headlight voltage dip debounce", ws, top_k=2)
+            self.assertTrue(hits and hits[0]["source"] == "bcm_notes.md")
+
+            # 3. Complexity router
+            fast_tier, _ = pipeline.classify_complexity("hi there")
+            hard_tier, _ = pipeline.classify_complexity("Design a complete ASPICE UDS CAPL HIL simulator test suite with traceability matrix and pytest report")
+            self.assertEqual(fast_tier, "fast")
+            self.assertEqual(hard_tier, "reasoning")
+
+            # 4. Output guardrails (secret redaction + JSON check)
+            fake_key = "AIza" + "Sy" + "X" * 30
+            bad = f"Key: {fake_key}\n```json\n{{bad json}}\n```"
+            chk = pipeline.verify_output(bad, ws, [])
+            self.assertFalse(chk["ok"])
+            self.assertNotIn(fake_key, chk["sanitized"])
+            self.assertIn("[REDACTED_SECRET]", chk["sanitized"])
+
+            # 5. MCP stdio JSON-RPC helper (graceful failure on missing binary)
+            mr = pipeline.mcp_call_stdio([], "tools/list")
+            self.assertFalse(mr["ok"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
