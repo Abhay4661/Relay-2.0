@@ -3,10 +3,14 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<meta name="theme-color" content="#05070c" />
+<meta name="theme-color" content="#0a0b09" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Relay 2.0" />
+<link rel="manifest" href="/manifest.json" />
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+<link rel="apple-touch-icon" href="/static/icon-192.png" />
 <title>Relay 2.0</title>
 <style>
   :root {
@@ -386,6 +390,7 @@
   <header class="topbar glass">
     <div class="top-controls">
       <button id="cmdPaletteBtn" class="search-trigger" title="Command Palette (Ctrl+K)"><span>Search</span><kbd>Ctrl+K</kbd></button>
+      <button id="installAppBtn" class="mini-btn primary" style="display:none;" title="Install Relay 2.0 as a standalone app">Install App</button>
       <button id="settingsBtn">Settings</button>
       <button id="memoryBtn">Memory</button>
       <button id="resetBtn">New</button>
@@ -2042,6 +2047,27 @@
     resize();
     requestAnimationFrame(draw);
   })();
+
+  // PWA Service Worker & Install App prompt
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  let deferredInstallPrompt = null;
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    const btn = $("installAppBtn");
+    if (btn) btn.style.display = "inline-flex";
+  });
+  if ($("installAppBtn")) {
+    $("installAppBtn").onclick = async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice.catch(() => {});
+      deferredInstallPrompt = null;
+      $("installAppBtn").style.display = "none";
+    };
+  }
 
   loadConfig();
 </script>

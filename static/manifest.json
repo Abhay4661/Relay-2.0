@@ -1,0 +1,29 @@
+{
+  "name": "Relay 2.0 — Agentic AI Workspace",
+  "short_name": "Relay 2.0",
+  "description": "Zero-dependency local Python agentic AI workspace with NVIDIA Studio UI, V&V lab, orchestration, and mobile LAN mode.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0a0b09",
+  "theme_color": "#76b900",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

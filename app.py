@@ -1970,6 +1970,25 @@ class ExecutorHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        pwa_assets = {
+            "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
+            "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
+            "/static/icon.svg": ("icon.svg", "image/svg+xml"),
+            "/static/icon-192.png": ("icon-192.png", "image/png"),
+            "/static/icon-512.png": ("icon-512.png", "image/png"),
+        }
+        if path in pwa_assets:
+            fname, ctype = pwa_assets[path]
+            fpath = STATIC_DIR / fname
+            if fpath.is_file():
+                raw = fpath.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-cache" if fname == "sw.js" else "public, max-age=3600")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
         if path == "/api/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "tls": _tls_enabled()})
             return
