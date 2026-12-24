@@ -123,7 +123,10 @@ COMMON_DIDS: dict[int, str] = {
 
 def _parse_hex_bytes(raw: str) -> list[int]:
     cleaned = raw.replace("0x", "").replace("0X", "")
-    cleaned = re.sub(r"[^0-9a-fA-F]", " ", cleaned)
+    # Reject invalid non-hex characters (allow whitespace, commas, hyphens, colons)
+    if re.search(r"[^0-9a-fA-F\s,:\-]", cleaned):
+        raise ValueError(f"Invalid hex input: {raw}")
+    cleaned = re.sub(r"[\s,:\-]+", " ", cleaned).strip()
     tokens = cleaned.split()
     if len(tokens) == 1 and len(tokens[0]) >= 2 and len(tokens[0]) % 2 == 0:
         tokens = [tokens[0][i : i + 2] for i in range(0, len(tokens[0]), 2)]
@@ -139,7 +142,10 @@ def _parse_hex_bytes(raw: str) -> list[int]:
 
 
 def decode_uds(raw_hex: str) -> dict[str, Any]:
-    data = _parse_hex_bytes(raw_hex)
+    try:
+        data = _parse_hex_bytes(raw_hex)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     sid = data[0]
     hex_str = " ".join(f"{b:02X}" for b in data)
 
@@ -211,7 +217,10 @@ def decode_can_signal(
     signed: bool = False,
 ) -> dict[str, Any]:
     """Extract raw integer & scaled physical value from a CAN frame payload."""
-    data = _parse_hex_bytes(raw_hex)
+    try:
+        data = _parse_hex_bytes(raw_hex)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     if length < 1 or length > 64:
         raise ValueError("Signal length must be between 1 and 64 bits.")
     total_bits = len(data) * 8
