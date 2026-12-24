@@ -502,8 +502,8 @@
           <pre id="vvUdsOut" class="preview-content" style="max-height:130px;display:none;"></pre>
         </div>
         <div class="card-box">
-          <div style="font-size:11.5px;color:var(--accent);font-weight:600;">CAN Signal Calculator</div>
-          <input id="vvCanHex" type="text" placeholder="Frame hex: 10 27 00 00 00 00 00 00" style="padding:6px 8px;border-radius:8px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-family:var(--mono);font-size:11.5px;" />
+          <div style="font-size:11.5px;color:var(--accent);font-weight:600;">CAN / CAN-FD Signal Calculator</div>
+          <input id="vvCanHex" type="text" placeholder="CAN / CAN-FD hex (up to 64 bytes): 10 27 00 00..." style="padding:6px 8px;border-radius:8px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-family:var(--mono);font-size:11.5px;" />
           <div class="row-2" style="gap:5px;">
             <input id="vvCanStart" type="number" value="0" placeholder="Start bit" style="padding:5px 7px;border-radius:7px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-size:11.5px;" />
             <input id="vvCanLen" type="number" value="16" placeholder="Length" style="padding:5px 7px;border-radius:7px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-size:11.5px;" />
@@ -527,6 +527,39 @@
             <button id="vvLogBtn" class="mini-btn primary">Scan</button>
           </div>
           <pre id="vvLogOut" class="preview-content" style="max-height:140px;display:none;"></pre>
+        </div>
+        <div class="card-box">
+          <div style="font-size:11.5px;color:var(--accent);font-weight:600;">Selenium / Playwright Locator Generator</div>
+          <div class="row-2" style="gap:5px;">
+            <input id="qaTag" type="text" value="button" placeholder="Tag (button, input, a)" style="padding:5px 7px;border-radius:7px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-size:11.5px;" />
+            <input id="qaAttr" type="text" placeholder="id or name or data-testid" style="padding:5px 7px;border-radius:7px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-size:11.5px;" />
+          </div>
+          <div style="display:flex;gap:5px;">
+            <input id="qaText" type="text" placeholder="Visible text (optional, e.g. Sign in)" style="flex:1;padding:5px 7px;border-radius:7px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-size:11.5px;" />
+            <button id="qaLocBtn" class="mini-btn primary">Build</button>
+          </div>
+          <pre id="qaLocOut" class="preview-content" style="max-height:145px;display:none;"></pre>
+        </div>
+        <div class="card-box">
+          <div style="font-size:11.5px;color:var(--accent);font-weight:600;">QA Regex &amp; JSON Tester</div>
+          <div style="display:flex;gap:5px;">
+            <input id="qaRegexInput" type="text" placeholder="Regex pattern (leave blank for JSON check)" style="flex:1;padding:5px 7px;border-radius:7px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-family:var(--mono);font-size:11px;" />
+            <button id="qaTestBtn" class="mini-btn primary">Test</button>
+          </div>
+          <textarea id="qaSampleInput" placeholder="Paste API JSON response or test log text..." style="width:100%;min-height:60px;padding:6px 8px;border-radius:7px;background:rgba(3,6,12,0.75);border:1px solid var(--edge);color:var(--text);font-family:var(--mono);font-size:11px;outline:none;resize:vertical;"></textarea>
+          <pre id="qaTestOut" class="preview-content" style="max-height:125px;display:none;"></pre>
+        </div>
+        <div class="card-box">
+          <div style="font-size:11.5px;color:var(--accent);font-weight:600;">Universal V&amp;V &amp; QA Methodologies</div>
+          <div class="hint">One-click test design prompts for every QA / SDET / developer role:</div>
+          <div style="display:flex;flex-wrap:wrap;gap:5px;">
+            <button type="button" class="mini-btn qa-method-btn" data-prompt="Design Black-Box test cases (Equivalence Partitioning, Boundary Value Analysis, Decision Table, State Transition) in a Markdown table for: ">Black-Box</button>
+            <button type="button" class="mini-btn qa-method-btn" data-prompt="Design White-Box unit tests covering statement, branch, path, and edge-case coverage (pytest/unittest) for: ">White-Box</button>
+            <button type="button" class="mini-btn qa-method-btn" data-prompt="Design Gray-Box &amp; REST API tests (status codes, auth, schema validation, negative payloads, latency) for: ">Gray-Box / API</button>
+            <button type="button" class="mini-btn qa-method-btn" data-prompt="Create a Selenium (Python) / Playwright Page Object Model automation script with explicit waits and assertions for: ">Selenium / PW</button>
+            <button type="button" class="mini-btn qa-method-btn" data-prompt="Create a Smoke, Sanity &amp; Regression test checklist prioritized for CI/CD release sign-off for: ">Regression / Smoke</button>
+            <button type="button" class="mini-btn qa-method-btn" data-prompt="Design Performance, Load &amp; Security (OWASP Top 10) test scenarios with pass/fail thresholds for: ">Perf &amp; Security</button>
+          </div>
         </div>
       </div>
 
@@ -2056,6 +2089,54 @@
     resize();
     requestAnimationFrame(draw);
   })();
+
+  // QA Automation Helpers: Selenium/Playwright Locator Generator + Regex/JSON Tester
+  if ($("qaLocBtn")) $("qaLocBtn").onclick = () => {
+    const tag = ($("qaTag").value || "*").trim().toLowerCase();
+    const attr = ($("qaAttr").value || "").trim();
+    const txt = ($("qaText").value || "").trim();
+    const css = attr ? `${tag}#${attr}` : `${tag}`;
+    const xpath = attr
+      ? `//${tag}[@id="${attr}" or @name="${attr}" or @data-testid="${attr}"]`
+      : (txt ? `//${tag}[normalize-space()="${txt}"]` : `//${tag}`);
+    const lines = [
+      `CSS:         ${css}`,
+      `XPath:       ${xpath}`,
+      `Selenium:    driver.find_element(By.XPATH, '${xpath}')`,
+      `Playwright:  page.locator('${attr ? `[id="${attr}"], [data-testid="${attr}"]` : (txt ? `${tag}:has-text("${txt}")` : tag)}')`,
+    ];
+    if (txt) lines.push(`PW Role:     page.getByText('${txt}')`);
+    const out = $("qaLocOut"); out.style.display = "block"; out.textContent = lines.join("\n");
+  };
+  if ($("qaTestBtn")) $("qaTestBtn").onclick = () => {
+    const pat = ($("qaRegexInput").value || "").trim();
+    const sample = $("qaSampleInput").value || "";
+    const out = $("qaTestOut"); out.style.display = "block";
+    if (!pat) {
+      try {
+        const parsed = JSON.parse(sample);
+        out.textContent = "VALID JSON\n" + JSON.stringify(parsed, null, 2).slice(0, 3000);
+      } catch (e) {
+        out.textContent = "INVALID JSON: " + e.message;
+      }
+      return;
+    }
+    try {
+      const re = new RegExp(pat, "g");
+      const matches = [...sample.matchAll(re)].map((m) => m[0]);
+      out.textContent = `Matches (${matches.length}):\n` + (matches.length ? matches.slice(0, 30).join("\n") : "(none)");
+    } catch (e) {
+      out.textContent = "INVALID REGEX: " + e.message;
+    }
+  };
+  document.querySelectorAll(".qa-method-btn").forEach((btn) => {
+    btn.onclick = () => {
+      promptInput.value = btn.dataset.prompt || "";
+      promptInput.dispatchEvent(new Event("input"));
+      promptInput.focus();
+      if (window.innerWidth <= 900) setMobileView("chat");
+    };
+  });
 
   // PWA Service Worker & Install App prompt
   if ("serviceWorker" in navigator) {
