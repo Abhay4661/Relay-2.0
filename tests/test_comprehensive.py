@@ -39,9 +39,10 @@ class WorkspaceAndFileToolsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             tools.resolve_path(self.tmp, "../outside.txt", True)
 
-    def test_block_dotdot_escape_windows(self) -> None:
+    def test_block_dotdot_escape_os_sep(self) -> None:
+        import os
         with self.assertRaises(ValueError):
-            tools.resolve_path(self.tmp, "..\\outside.txt", True)
+            tools.resolve_path(self.tmp, os.path.join("..", "outside.txt"), True)
 
     def test_block_nested_escape(self) -> None:
         with self.assertRaises(ValueError):
