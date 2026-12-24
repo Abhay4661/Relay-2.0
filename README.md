@@ -1,4 +1,4 @@
-# Relay 2.0 — Automotive V&V Edition
+# Relay 2.0
 
 [![Relay 2.0 Tests](https://github.com/Abhay4661/Relay-2.0/actions/workflows/tests.yml/badge.svg)](https://github.com/Abhay4661/Relay-2.0/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
