@@ -3,7 +3,7 @@
 [![Relay 2.0 Tests](https://github.com/Abhay4661/Relay-2.0/actions/workflows/tests.yml/badge.svg)](https://github.com/Abhay4661/Relay-2.0/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A **zero-dependency local Python agentic AI workspace** (`stdlib` + single-file frosted-glass UI for PC & mobile) designed for fast, transparent coding, research, and **Automotive V&V** workflows (UDS ISO 14229, CAN/CAN-FD, CAPL, HIL log analysis, ASPICE).
+A **zero-dependency local Python agentic AI workspace** (`stdlib` + single-file UI for PC, mobile, and installable PWA/desktop app) designed for fast, transparent coding, research, automation, and optional domain extensions (such as the built-in `V&V` tab).
 
 ---
 
